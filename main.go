@@ -311,6 +311,7 @@ func run(params *Params) {
 		WarnBefore:                 params.WarnBefore,
 		Sound:                      params.Sound,
 		AlertUnansweredInvitations: preferenceStore.AlertUnansweredInvitations,
+		SnoozedUntil:               ackStore.SnoozedUntil,
 	})
 	if err := gui.Init(gui.Config{
 		Port:     params.Port,
@@ -333,6 +334,9 @@ func run(params *Params) {
 		},
 		UnackEventFn: func(eventID string, startTime time.Time) error {
 			return ackStore.Unack(reminder.AckEventKey(eventID, startTime), reminder.EventAckID)
+		},
+		SnoozedUntilFn: func(eventID string, startTime time.Time) time.Time {
+			return ackStore.SnoozedUntil(reminder.AckEventKey(eventID, startTime))
 		},
 		RemindersFn: func(event calendar.Event, startTime time.Time) []gui.Reminder {
 			rs := finder.Reminders(event, startTime)
@@ -448,30 +452,15 @@ func runTestAlert(params *Params) {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		start := time.Now().Add(2 * time.Minute)
-		slog.Info("firing test alert", "dashboard", fmt.Sprintf("http://127.0.0.1:%d/", params.Port))
-		gui.ShowPopupBlocking(gui.ReminderInfo{
-			Summary:       "TEST ALERT — oh shit, a meeting!",
-			StartTime:     start,
-			EndTime:       start.Add(30 * time.Minute),
-			TimeUntil:     time.Until(start),
-			ReminderID:    "test-alert",
-			Sound:         params.Sound,
-			Location:      "Your screen",
-			OrganizerName: "oh-shit-meeting self-test",
-			Fullscreen:    params.Fullscreen,
-			Calendar:      "Test calendar",
-			Description: "<p>This is a <b>synthetic</b> alert fired with <code>--display-test-alert</code>.</p>" +
-				"<p>The real alert renders the event description here — sanitized against an allowlist so tags like <a href=\"https://example.com\">safe links</a>, <i>italics</i>, and lists work, but <code>&lt;script&gt;</code> and event handlers are stripped.</p>" +
-				"<ul><li>Attendees below</li><li>Join Meet button above</li><li>Open in Google Calendar link at the bottom</li></ul>" +
-				"<p>Acknowledge to exit.</p>",
-			HangoutLink: "https://meet.google.com/test-test-test",
-			HtmlLink:    "https://calendar.google.com/",
-			Attendees: []gui.Attendee{
-				{DisplayName: "You", Email: "you@example.com", ResponseStatus: "accepted", Self: true},
-				{DisplayName: "A colleague", Email: "colleague@example.com", ResponseStatus: "accepted"},
-				{DisplayName: "Someone busy", Email: "busy@example.com", ResponseStatus: "tentative"},
-			},
-		})
+		for {
+			slog.Info("firing test alert", "dashboard", fmt.Sprintf("http://127.0.0.1:%d/", params.Port))
+			result := showTestAlert(params, start)
+			if result.Snooze <= 0 {
+				break
+			}
+			slog.Info("test alert snoozed", "for", format.Duration(result.Snooze))
+			time.Sleep(result.Snooze)
+		}
 		slog.Info("test alert acknowledged — exiting in 2s")
 		// Give the page time to poll /state once more and flip back to the
 		// dashboard view so the user sees confirmation before we exit.
@@ -479,6 +468,32 @@ func runTestAlert(params *Params) {
 		os.Exit(0)
 	}()
 	gui.Run()
+}
+
+func showTestAlert(params *Params, start time.Time) gui.AlertResult {
+	return gui.ShowPopupBlocking(gui.ReminderInfo{
+		Summary:       "TEST ALERT — oh shit, a meeting!",
+		StartTime:     start,
+		EndTime:       start.Add(30 * time.Minute),
+		TimeUntil:     time.Until(start),
+		ReminderID:    "test-alert",
+		Sound:         params.Sound,
+		Location:      "Your screen",
+		OrganizerName: "oh-shit-meeting self-test",
+		Fullscreen:    params.Fullscreen,
+		Calendar:      "Test calendar",
+		Description: "<p>This is a <b>synthetic</b> alert fired with <code>--display-test-alert</code>.</p>" +
+			"<p>The real alert renders the event description here — sanitized against an allowlist so tags like <a href=\"https://example.com\">safe links</a>, <i>italics</i>, and lists work, but <code>&lt;script&gt;</code> and event handlers are stripped.</p>" +
+			"<ul><li>Attendees below</li><li>Join Meet button above</li><li>Open in Google Calendar link at the bottom</li></ul>" +
+			"<p>Acknowledge to exit, or snooze to see it again.</p>",
+		HangoutLink: "https://meet.google.com/test-test-test",
+		HtmlLink:    "https://calendar.google.com/",
+		Attendees: []gui.Attendee{
+			{DisplayName: "You", Email: "you@example.com", ResponseStatus: "accepted", Self: true},
+			{DisplayName: "A colleague", Email: "colleague@example.com", ResponseStatus: "accepted"},
+			{DisplayName: "Someone busy", Email: "busy@example.com", ResponseStatus: "tentative"},
+		},
+	})
 }
 
 type eventStore struct {
@@ -567,7 +582,7 @@ func runLoop(params *Params, store *eventStore, ackStore *ack.FileStore, finder 
 					Organizer:      a.Organizer,
 				})
 			}
-			gui.ShowPopupBlocking(gui.ReminderInfo{
+			result := gui.ShowPopupBlocking(gui.ReminderInfo{
 				Summary:        info.Event.Summary,
 				StartTime:      info.StartTime,
 				EndTime:        endTime,
@@ -584,6 +599,15 @@ func runLoop(params *Params, store *eventStore, ackStore *ack.FileStore, finder 
 				HtmlLink:       info.Event.HtmlLink,
 				Attendees:      attendees,
 			})
+
+			if result.Snooze > 0 {
+				until := time.Now().Add(result.Snooze)
+				slog.Info("Reminder snoozed", "event", info.Event.Summary, "until", until.Local().Format("15:04"))
+				if err := ackStore.Snooze(info.AckEventKey, until); err != nil {
+					slog.Error("Failed to snooze reminder", "error", err)
+				}
+				continue
+			}
 
 			if err := ackStore.MarkAcked(info.AckEventKey, info.ReminderID); err != nil {
 				slog.Error("Failed to mark reminder as acknowledged", "error", err)

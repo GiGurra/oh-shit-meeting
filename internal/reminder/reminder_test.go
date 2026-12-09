@@ -1083,3 +1083,69 @@ func TestFindNext_NoAckShouldStillShowStarted(t *testing.T) {
 		t.Errorf("expected started reminder, got %s", result.ReminderID)
 	}
 }
+
+// === Snooze ===
+
+func TestFindNext_SnoozeHoldsAlertsUntilExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 57, 0, 0, time.UTC)
+	start := now.Add(3 * time.Minute)
+	event := makeEvent("e1", "Standup", start, start.Add(30*time.Minute))
+	ackKey := AckEventKey("e1", start)
+	snoozes := map[string]time.Time{ackKey: now.Add(2 * time.Minute)}
+
+	clock := &mockClock{now: now}
+	finder := NewFinder(newMockAckStore(), clock, Config{
+		WarnBefore:   5 * time.Minute,
+		SnoozedUntil: func(k string) time.Time { return snoozes[k] },
+	})
+
+	if got := finder.FindNext([]calendar.Event{event}); got != nil {
+		t.Fatalf("expected snoozed event to stay silent, got %+v", got)
+	}
+
+	clock.now = now.Add(2 * time.Minute)
+	got := finder.FindNext([]calendar.Event{event})
+	if got == nil || got.ReminderID != "global" {
+		t.Fatalf("expected global reminder after snooze, got %+v", got)
+	}
+}
+
+func TestFindNext_SnoozePastStartFiresStarted(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 57, 0, 0, time.UTC)
+	start := now.Add(3 * time.Minute)
+	event := makeEvent("e1", "Standup", start, start.Add(30*time.Minute))
+	ackKey := AckEventKey("e1", start)
+	snoozes := map[string]time.Time{ackKey: now.Add(10 * time.Minute)}
+
+	clock := &mockClock{now: now.Add(5 * time.Minute)}
+	finder := NewFinder(newMockAckStore(), clock, Config{
+		WarnBefore:   5 * time.Minute,
+		SnoozedUntil: func(k string) time.Time { return snoozes[k] },
+	})
+	if got := finder.FindNext([]calendar.Event{event}); got != nil {
+		t.Fatalf("expected no alert while snoozed past start, got %+v", got)
+	}
+
+	clock.now = now.Add(10 * time.Minute)
+	got := finder.FindNext([]calendar.Event{event})
+	if got == nil || got.ReminderID != "started" {
+		t.Fatalf("expected started alert after snooze, got %+v", got)
+	}
+}
+
+func TestFindNext_SnoozeDoesNotHideOtherEvents(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 57, 0, 0, time.UTC)
+	start := now.Add(3 * time.Minute)
+	a := makeEvent("a", "A", start, start.Add(30*time.Minute))
+	b := makeEvent("b", "B", start.Add(time.Minute), start.Add(30*time.Minute))
+	snoozes := map[string]time.Time{AckEventKey("a", start): now.Add(5 * time.Minute)}
+
+	finder := NewFinder(newMockAckStore(), &mockClock{now: now}, Config{
+		WarnBefore:   5 * time.Minute,
+		SnoozedUntil: func(k string) time.Time { return snoozes[k] },
+	})
+	got := finder.FindNext([]calendar.Event{a, b})
+	if got == nil || got.Event.ID != "b" {
+		t.Fatalf("expected event b to alert, got %+v", got)
+	}
+}

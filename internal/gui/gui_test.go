@@ -601,3 +601,67 @@ func TestStateIncludesBackendFetchOutcome(t *testing.T) {
 		t.Fatalf("fetch DTO = %+v", state.Fetch)
 	}
 }
+
+func TestHandleSnooze(t *testing.T) {
+	setActive := func() chan struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		done := make(chan struct{})
+		active = &ReminderInfo{ReminderID: "global"}
+		activeDone = done
+		activeResult = AlertResult{}
+		return done
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		active, activeDone, activeResult = nil, nil, AlertResult{}
+		mu.Unlock()
+	})
+
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"missing minutes", "id=global", http.StatusBadRequest},
+		{"zero", "id=global&minutes=0", http.StatusBadRequest},
+		{"fraction", "id=global&minutes=1.5", http.StatusBadRequest},
+		{"too long", "id=global&minutes=1441", http.StatusBadRequest},
+		{"wrong id", "id=10m&minutes=5", http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setActive()
+			rec := httptest.NewRecorder()
+			handleSnooze(rec, httptest.NewRequest(http.MethodPost, "/snooze?"+tc.query, nil))
+			if rec.Code != tc.want {
+				t.Fatalf("got %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+
+	done := setActive()
+	rec := httptest.NewRecorder()
+	handleSnooze(rec, httptest.NewRequest(http.MethodPost, "/snooze?id=global&minutes=10", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("got %d, want 204", rec.Code)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("snooze did not dismiss the alert")
+	}
+	mu.Lock()
+	got := activeResult.Snooze
+	mu.Unlock()
+	if got != 10*time.Minute {
+		t.Fatalf("got snooze %v, want 10m", got)
+	}
+
+	// A plain ack records no snooze.
+	done = setActive()
+	rec = httptest.NewRecorder()
+	handleAck(rec, httptest.NewRequest(http.MethodPost, "/ack?id=global", nil))
+	<-done
+	if activeResult.Snooze != 0 {
+		t.Fatalf("ack should not snooze, got %v", activeResult.Snooze)
+	}
+}
