@@ -8,7 +8,8 @@ A calendar reminder daemon that makes sure you never miss a meeting. Serves a lo
 
 - **Local dashboard** — `http://127.0.0.1:47448/` shows that the daemon is running and lists upcoming events. Each event is an accordion that expands into description, attendees, Meet link, and "Open in Google Calendar"
 - **Flashing red panic page** — the same dashboard tab flips into a full-viewport alert when a reminder fires; the browser is also auto-opened/focused for good measure
-- **Looping alert sound** — keeps playing until you click ACKNOWLEDGE
+- **Looping alert sound** — keeps playing until you click ACKNOWLEDGE or SNOOZE
+- **Snooze** — dismiss an alert for 1, 2, 3, 5 or 10 minutes (or a custom length up to 24h); the alert fires again when the snooze ends
 - **Systray icon** — calendar-shaped status at a glance: check when healthy, amber keyhole when auth needs attention, and alternating red alert frames during active alerts; "Open dashboard" / "Quit" menu. Pure-Go on Windows; gracefully no-ops where no tray host is available (e.g. WSL, some GNOME setups)
 - **Google Calendar integration** — native OAuth2 (or `gws`/`gog` CLI as an explicit backend)
 - **Custom reminder support** — respects your calendar's reminder settings (30m, 2h, etc.)
@@ -22,7 +23,7 @@ A calendar reminder daemon that makes sure you never miss a meeting. Serves a lo
 
 ## What it looks like
 
-The dashboard lives at `http://127.0.0.1:47448/` (override with `--port`). In idle state it shows upcoming events as expandable cards with countdowns, attendees, Meet links, descriptions, and a link back into Google Calendar. When a reminder fires, the same page flips into a flashing red panic view with a huge ACKNOWLEDGE button and a prominent Join Google Meet button if the event has a hangout link. The browser tab is auto-focused so you can't hide from it.
+The dashboard lives at `http://127.0.0.1:47448/` (override with `--port`). In idle state it shows upcoming events as expandable cards with countdowns, attendees, Meet links, descriptions, and a link back into Google Calendar. When a reminder fires, the same page flips into a flashing red panic view with a huge ACKNOWLEDGE button, a SNOOZE dropdown, and a prominent Join Google Meet button if the event has a hangout link. The browser tab is auto-focused so you can't hide from it.
 
 The top banner separates authentication from actual calendar fetches. It shows the last successful fetch time, received and filtered event counts, and per-calendar coverage when the backend provides it. Expand **Fetch details** for the requested date range, duration, trigger and errors. **Fetch now** / **Retry fetch** requests a backend poll; successful re-authentication also requests one.
 
@@ -170,10 +171,10 @@ oh-shit-meeting &; disown
    - Opens/focuses the browser so the alert comes to the front
    - Flashes the tray icon between two distinct red alert frames
    - Plays the alert sound on loop
-6. Click ACKNOWLEDGE (the big white button on the panic page) to dismiss
+6. Click ACKNOWLEDGE (the big white button on the panic page) to dismiss, or pick a length and click SNOOZE. A snooze silences every alert for that event occurrence until it ends (stored as `snoozed-until` in the event's ack directory, so it survives restarts), then whichever reminder is still pending fires again — "started" if the meeting has begun meanwhile
 7. Stale ack files are cleaned up automatically after 7 days
 
-The dashboard endpoints (`/`, `/state`, `/ack`) are bound to loopback only, reject requests with non-loopback `Host` headers (DNS-rebinding defence), and require a same-origin `Origin` on unsafe methods. ACK requires the exact reminder ID of the currently active alert.
+The dashboard endpoints (`/`, `/state`, `/ack`, `/snooze`) are bound to loopback only, reject requests with non-loopback `Host` headers (DNS-rebinding defence), and require a same-origin `Origin` on unsafe methods. ACK and snooze require the exact reminder ID of the currently active alert.
 
 ## Running as a Background Service
 

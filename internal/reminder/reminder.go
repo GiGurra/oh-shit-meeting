@@ -47,6 +47,10 @@ type Config struct {
 	// AlertUnansweredInvitations is evaluated for each reminder check so a
 	// dashboard preference change takes effect immediately. Nil defaults on.
 	AlertUnansweredInvitations func() bool
+	// SnoozedUntil returns when a snooze on the event occurrence (by ack
+	// key) ends. Every alert for that occurrence is held until then. Nil
+	// disables snoozing.
+	SnoozedUntil func(ackKey string) time.Time
 }
 
 // Finder finds reminders that should fire
@@ -179,6 +183,12 @@ func (f *Finder) FindNext(events []calendar.Event) *Info {
 
 		// Skip if the user ack'd the whole event from the dashboard
 		if f.ackStore.IsAcked(ackKey, EventAckID) {
+			continue
+		}
+
+		// Hold every alert for a snoozed occurrence until the snooze ends.
+		// Whichever reminder is still pending (or "started") fires after.
+		if f.config.SnoozedUntil != nil && now.Before(f.config.SnoozedUntil(ackKey)) {
 			continue
 		}
 

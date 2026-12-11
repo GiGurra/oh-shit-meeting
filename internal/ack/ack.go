@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -13,6 +14,8 @@ type Store interface {
 	IsAcked(eventID, reminderID string) bool
 	MarkAcked(eventID, reminderID string) error
 	Unack(eventID, reminderID string) error
+	SnoozedUntil(eventID string) time.Time
+	Snooze(eventID string, until time.Time) error
 }
 
 // FileStore implements Store using the filesystem
@@ -28,6 +31,14 @@ func (s *FileStore) MarkAcked(eventID, reminderID string) error {
 
 func (s *FileStore) Unack(eventID, reminderID string) error {
 	return Unack(eventID, reminderID)
+}
+
+func (s *FileStore) SnoozedUntil(eventID string) time.Time {
+	return SnoozedUntil(eventID)
+}
+
+func (s *FileStore) Snooze(eventID string, until time.Time) error {
+	return Snooze(eventID, until)
 }
 
 // dirFunc returns the directory for storing ack files.
@@ -70,6 +81,37 @@ func MarkAcked(eventID, reminderID string) error {
 func Unack(eventID, reminderID string) error {
 	if err := os.Remove(path(eventID, reminderID)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove ack file: %w", err)
+	}
+	return nil
+}
+
+func snoozePath(eventID string) string {
+	return filepath.Join(dirFunc(), filepath.Base(eventID), "snoozed-until")
+}
+
+// SnoozedUntil returns when the snooze for an event occurrence ends, or the
+// zero time when it is not snoozed (or the marker is unreadable).
+func SnoozedUntil(eventID string) time.Time {
+	data, err := os.ReadFile(snoozePath(eventID))
+	if err != nil {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data)))
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// Snooze silences every alert for an event occurrence until the given time.
+// A later call replaces the previous snooze.
+func Snooze(eventID string, until time.Time) error {
+	p := snoozePath(eventID)
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return fmt.Errorf("failed to create ack directory: %w", err)
+	}
+	if err := os.WriteFile(p, []byte(until.UTC().Format(time.RFC3339)), 0644); err != nil {
+		return fmt.Errorf("failed to write snooze file: %w", err)
 	}
 	return nil
 }

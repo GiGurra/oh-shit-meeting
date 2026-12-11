@@ -37,6 +37,9 @@ type Config struct {
 	RemindersFn     func(event calendar.Event, startTime time.Time) []Reminder
 	AckReminderFn   func(eventID string, startTime time.Time, reminderID string) error
 	UnackReminderFn func(eventID string, startTime time.Time, reminderID string) error
+	// SnoozedUntilFn reports when an event occurrence's snooze ends (zero if
+	// not snoozed) so the dashboard can show it. May be nil.
+	SnoozedUntilFn func(eventID string, startTime time.Time) time.Time
 	// AuthStatusFn is called whenever the dashboard or tray needs to know
 	// whether browser auth is current. May be nil (tray stays healthy).
 	AuthStatusFn  func() AuthStatus
@@ -120,10 +123,20 @@ type Attendee struct {
 	Organizer      bool
 }
 
+// AlertResult says how the user dismissed an alert. Snooze is zero for a
+// plain acknowledge.
+type AlertResult struct {
+	Snooze time.Duration
+}
+
+// MaxSnooze caps custom snooze lengths so a typo can't silence an event for days.
+const MaxSnooze = 24 * time.Hour
+
 var (
 	mu           sync.Mutex
 	active       *ReminderInfo
 	activeDone   chan struct{}
+	activeResult AlertResult
 	cfg          Config
 	healthyIcon  []byte
 	authIcon     []byte
@@ -158,6 +171,7 @@ func Init(c Config) error {
 	mux.HandleFunc("/favicon.png", guardLocal(handleFavicon))
 	mux.HandleFunc("/state", guardLocal(handleState))
 	mux.HandleFunc("/ack", guardLocal(handleAck))
+	mux.HandleFunc("/snooze", guardLocal(handleSnooze))
 	mux.HandleFunc("/ack-event", guardLocal(handleEventAck))
 	mux.HandleFunc("/unack-event", guardLocal(handleEventUnack))
 	mux.HandleFunc("/ack-reminder", guardLocal(handleReminderAck))
@@ -289,12 +303,13 @@ func dashURL() string {
 }
 
 // ShowPopupBlocking sets the active alert, pops the dashboard to front, and
-// blocks until /ack is called for this reminder.
-func ShowPopupBlocking(info ReminderInfo) {
+// blocks until /ack or /snooze is called for this reminder.
+func ShowPopupBlocking(info ReminderInfo) AlertResult {
 	done := make(chan struct{})
 	mu.Lock()
 	active = &info
 	activeDone = done
+	activeResult = AlertResult{}
 	mu.Unlock()
 
 	sound.StartLoop(info.Sound)
@@ -307,12 +322,14 @@ func ShowPopupBlocking(info ReminderInfo) {
 	sound.StopLoop()
 
 	mu.Lock()
+	result := activeResult
 	active = nil
 	activeDone = nil
 	mu.Unlock()
 
 	// Let UI settle before a potential next alert
 	time.Sleep(100 * time.Millisecond)
+	return result
 }
 
 func flashTray(done <-chan struct{}) {
@@ -374,6 +391,7 @@ type eventDTO struct {
 	Attendees        []attendeeDTO `json:"attendees,omitempty"`
 	Status           string        `json:"status,omitempty"`
 	Acked            bool          `json:"acked,omitempty"`
+	SnoozedUntil     *time.Time    `json:"snoozedUntil,omitempty"`
 	Declined         bool          `json:"declined,omitempty"`
 	AwaitingResponse bool          `json:"awaitingResponse,omitempty"`
 	Reminders        []reminderDTO `json:"reminders,omitempty"`
@@ -614,6 +632,31 @@ func handleAck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
 	}
+	dismissActive(w, id, AlertResult{})
+}
+
+// handleSnooze dismisses the active alert for ?minutes=N; the caller decides
+// when to alert again.
+func handleSnooze(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		http.Error(w, "missing id", http.StatusBadRequest)
+		return
+	}
+	minutes, err := strconv.Atoi(r.URL.Query().Get("minutes"))
+	d := time.Duration(minutes) * time.Minute
+	if err != nil || minutes < 1 || d > MaxSnooze {
+		http.Error(w, fmt.Sprintf("minutes must be a whole number from 1 to %d", int(MaxSnooze/time.Minute)), http.StatusBadRequest)
+		return
+	}
+	dismissActive(w, id, AlertResult{Snooze: d})
+}
+
+func dismissActive(w http.ResponseWriter, id string, result AlertResult) {
 	mu.Lock()
 	defer mu.Unlock()
 	if active == nil || activeDone == nil {
@@ -624,6 +667,7 @@ func handleAck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "alert id mismatch", http.StatusConflict)
 		return
 	}
+	activeResult = result
 	close(activeDone)
 	activeDone = nil
 	w.WriteHeader(http.StatusNoContent)
@@ -708,7 +752,18 @@ func visibleEvents() (previous, upcoming []eventDTO) {
 	if cfg.EventsFn == nil {
 		return nil, nil
 	}
-	return splitEvents(cfg.EventsFn(), time.Now(), cfg.IsEventAckedFn, cfg.RemindersFn)
+	now := time.Now()
+	previous, upcoming = splitEvents(cfg.EventsFn(), now, cfg.IsEventAckedFn, cfg.RemindersFn)
+	if cfg.SnoozedUntilFn != nil {
+		for _, list := range [][]eventDTO{previous, upcoming} {
+			for i := range list {
+				if until := cfg.SnoozedUntilFn(list[i].ID, list[i].StartTime); until.After(now) {
+					list[i].SnoozedUntil = &until
+				}
+			}
+		}
+	}
+	return previous, upcoming
 }
 
 // splitEvents is the pure, testable core of visibleEvents. It keeps events
@@ -1127,6 +1182,19 @@ const indexHTML = `<!doctype html>
   }
   .panic button { background: white; color: #c81e1e; }
   .panic button:hover { background: #eee; }
+  .panic .snooze { display: inline-flex; gap: 0.5rem; align-items: stretch; flex-wrap: wrap; justify-content: center; }
+  .panic .snooze select, .panic .snooze input {
+    font: inherit; font-size: clamp(1rem, 2.2vw, 1.4rem); font-weight: 600;
+    border: 2px solid white; border-radius: 0.5rem; padding: 0.5rem 0.75rem;
+    background: rgba(0, 0, 0, 0.25); color: white;
+  }
+  .panic .snooze select option { color: black; }
+  .panic .snooze input { width: 6.5em; }
+  .panic .snooze input::placeholder { color: #fffb; }
+  .panic button.snooze-btn { background: transparent; color: white; border: 2px solid white; }
+  .panic button.snooze-btn:hover { background: rgba(255, 255, 255, 0.15); }
+  .panic .snooze-error { flex-basis: 100%; font-weight: 600; min-height: 0; }
+  .snooze-badge { background: #e0e7ff; color: #3a3f9b; }
   .panic .join-meet { background: #1a73e8; color: white; }
   .panic .join-meet:hover { background: #1557b0; }
   .panic .details {
@@ -1263,7 +1331,7 @@ function renderAckActions(e) {
 
 function eventKey(e) {
   const remKey = (e.reminders || []).map(r => r.id + (r.acked ? "1" : "0")).join(",");
-  return (e.id || "") + "|" + (e.summary || "") + "|" + (e.startTime || "") + "|" + (e.hangoutLink || "") + "|" + ((e.attendees || []).length) + "|" + (e.description || "").length + "|" + (e.location || "") + "|" + (e.acked ? "1" : "0") + "|" + (e.declined ? "1" : "0") + "|" + (e.awaitingResponse ? "1" : "0") + "|" + remKey;
+  return (e.id || "") + "|" + (e.summary || "") + "|" + (e.startTime || "") + "|" + (e.hangoutLink || "") + "|" + ((e.attendees || []).length) + "|" + (e.description || "").length + "|" + (e.location || "") + "|" + (e.acked ? "1" : "0") + "|" + (e.declined ? "1" : "0") + "|" + (e.awaitingResponse ? "1" : "0") + "|" + (e.snoozedUntil || "") + "|" + remKey;
 }
 
 function renderEventListItem(e, now) {
@@ -1275,6 +1343,7 @@ function renderEventListItem(e, now) {
   if (e.hangoutLink) html += ' <span class="meet-badge" title="Has Google Meet">📹</span>';
   if (e.declined) html += ' <span class="declined-badge">× DECLINED</span>';
   else if (e.acked) html += ' <span class="ack-badge">✓ ACKED</span>';
+  else if (e.snoozedUntil) html += ' <span class="ack-badge snooze-badge">💤 until ' + escapeHtml(fmtTime(new Date(e.snoozedUntil))) + '</span>';
   else if (e.awaitingResponse) html += ' <span class="awaiting-badge">AWAITING RESPONSE</span>';
   html += '<div class="meta">';
   html += '<span class="countdown">' + fmtDateTime(start) + ' — ' + relPhrase(start.getTime(), now) + '</span>';
@@ -1609,6 +1678,14 @@ function renderPanic(state) {
       html += '<a class="join-meet" href="' + escapeAttr(a.hangoutLink) + '" target="_blank" rel="noopener">📹 Join Google Meet</a>';
     }
     html += '<button id="ackBtn">ACKNOWLEDGE</button>';
+    html += '<div class="snooze">'
+      + '<select id="snoozeSel" aria-label="Snooze length">'
+      + [1, 2, 3, 5, 10].map(m => '<option value="' + m + '"' + (m === 5 ? ' selected' : '') + '>' + m + ' min</option>').join('')
+      + '<option value="custom">Custom…</option></select>'
+      + '<input id="snoozeCustom" type="number" min="1" max="1440" step="1" placeholder="minutes" aria-label="Custom snooze minutes" hidden>'
+      + '<button id="snoozeBtn" class="snooze-btn">💤 SNOOZE</button>'
+      + '<div id="snoozeError" class="snooze-error" role="alert"></div>'
+      + '</div>';
     html += '</div>';
 
     const hasDetails = a.description || (a.attendees && a.attendees.length) || a.endTime || a.htmlLink;
@@ -1640,6 +1717,7 @@ function renderPanic(state) {
     root.innerHTML = html;
     lastRendered = key;
     document.getElementById("ackBtn").addEventListener("click", () => ack(a.reminderId));
+    bindSnooze(a.reminderId);
     const joinEl = root.querySelector('a.join-meet');
     if (joinEl) joinEl.addEventListener("click", () => ack(a.reminderId));
     if (a.fullscreen && !wasFullscreen) {
@@ -1654,9 +1732,41 @@ function renderPanic(state) {
   }
 }
 
+function bindSnooze(id) {
+  const sel = document.getElementById("snoozeSel");
+  const custom = document.getElementById("snoozeCustom");
+  const btn = document.getElementById("snoozeBtn");
+  const err = document.getElementById("snoozeError");
+  const submit = () => {
+    const raw = sel.value === "custom" ? custom.value : sel.value;
+    const minutes = Number(raw);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+      err.textContent = "Enter whole minutes from 1 to 1440";
+      custom.focus();
+      return;
+    }
+    snooze(id, minutes);
+  };
+  sel.addEventListener("change", () => {
+    custom.hidden = sel.value !== "custom";
+    err.textContent = "";
+    if (!custom.hidden) custom.focus();
+  });
+  custom.addEventListener("keydown", ev => { if (ev.key === "Enter") submit(); });
+  btn.addEventListener("click", submit);
+}
+
+async function snooze(id, minutes) {
+  await dismiss("/snooze?id=" + encodeURIComponent(id) + "&minutes=" + minutes);
+}
+
 async function ack(id) {
+  await dismiss("/ack?id=" + encodeURIComponent(id));
+}
+
+async function dismiss(url) {
   try {
-    await fetch("/ack?id=" + encodeURIComponent(id), { method: "POST" });
+    await fetch(url, { method: "POST" });
   } catch (e) { /* ignore */ }
   if (document.fullscreenElement) {
     document.exitFullscreen?.().catch(() => {});

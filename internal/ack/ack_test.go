@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestIsAcked_NotAcked(t *testing.T) {
@@ -251,5 +252,33 @@ func TestFileStore_Unack(t *testing.T) {
 	}
 	if store.IsAcked("evt-store", "event") {
 		t.Error("expected ack removed after FileStore.Unack")
+	}
+}
+
+func TestSnooze_RoundTrip(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalDirFunc := dirFunc
+	dirFunc = func() string { return tmpDir }
+	defer func() { dirFunc = originalDirFunc }()
+
+	if got := SnoozedUntil("event-1"); !got.IsZero() {
+		t.Fatalf("expected zero snooze, got %v", got)
+	}
+	until := time.Date(2026, 12, 9, 13, 5, 0, 0, time.UTC)
+	if err := Snooze("event-1", until); err != nil {
+		t.Fatalf("Snooze failed: %v", err)
+	}
+	if got := SnoozedUntil("event-1"); !got.Equal(until) {
+		t.Fatalf("expected %v, got %v", until, got)
+	}
+	later := until.Add(5 * time.Minute)
+	if err := Snooze("event-1", later); err != nil {
+		t.Fatalf("Snooze failed: %v", err)
+	}
+	if got := SnoozedUntil("event-1"); !got.Equal(later) {
+		t.Fatalf("expected re-snooze to replace, got %v", got)
+	}
+	if got := SnoozedUntil("event-2"); !got.IsZero() {
+		t.Fatalf("snooze leaked to another event: %v", got)
 	}
 }
